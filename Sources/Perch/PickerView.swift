@@ -3,6 +3,9 @@ import Carbon.HIToolbox
 import SwiftUI
 
 final class PickerModel: ObservableObject {
+    struct Scope: Equatable { var folder: String; var config: String }
+    /// 폴더에서 시작할 때는 그 폴더의 대화만 보여준다.
+    @Published private(set) var scope: Scope?
     @Published var query = "" { didSet { if query != oldValue { selected = shown.first?.id } } }
     @Published var selected: String?
     @Published private(set) var all: [Conversation] = []
@@ -19,9 +22,25 @@ final class PickerModel: ObservableObject {
     func reload() {
         guard !loading else { return }
         loading = true
-        queue.async { [reader] in
-            let found = reader.read()
-            DispatchQueue.main.async { self.show(found) }
+        queue.async { [reader, scope] in
+            let found = scope.map { reader.read(folder: $0.folder, config: $0.config) } ?? reader.read()
+            DispatchQueue.main.async {
+                // 읽는 사이에 보여줄 범위가 바뀌었으면 다시 읽는다.
+                if scope == self.scope { self.show(found) } else { self.loading = false; self.reload() }
+            }
+        }
+    }
+
+    func begin(scope: Scope?, found: [Conversation]? = nil) {
+        if scope != self.scope { all = []; loaded = false }
+        self.scope = scope
+        query = ""
+        selected = nil
+        if let found {
+            all = found
+            loaded = true
+            // 터미널의 `claude --continue`가 고르는 대화. 바로 Return을 누르면 이어진다.
+            selected = found.max { $0.updated < $1.updated }?.id
         }
     }
 
@@ -44,6 +63,7 @@ struct PickerView: View {
     @ObservedObject var model: PickerModel
     var choose: (Conversation) -> Void
     var chooseFolder: () -> Void
+    var startNew: (PickerModel.Scope) -> Void
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -51,7 +71,7 @@ struct PickerView: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
-                TextField("폴더나 대화 제목으로 찾기", text: $model.query)
+                TextField(model.scope == nil ? "폴더나 대화 제목으로 찾기" : "이 폴더의 대화 찾기", text: $model.query)
                     .textFieldStyle(.plain).font(.title3).focused($focused)
                     .onSubmit { if let picked = model.shown.first(where: { $0.id == model.selected }) { choose(picked) } }
             }
@@ -72,7 +92,11 @@ struct PickerView: View {
             }
             Divider()
             HStack {
-                Button("새 폴더에서 시작…", action: chooseFolder)
+                if let scope = model.scope {
+                    Button("새 대화로 시작 (⌘N)") { startNew(scope) }.keyboardShortcut("n")
+                } else {
+                    Button("폴더에서 시작…", action: chooseFolder)
+                }
                 Spacer()
                 Text("↑↓ 고르기 · Return 열기 · Esc 닫기").font(.caption).foregroundStyle(.secondary)
             }
@@ -129,7 +153,7 @@ final class PickerPanel: NSPanel {
     private let model = PickerModel()
     private var timer: Timer?
 
-    init(choose: @escaping (Conversation) -> Void, chooseFolder: @escaping () -> Void) {
+    init(choose: @escaping (Conversation) -> Void, chooseFolder: @escaping () -> Void, startNew: @escaping (PickerModel.Scope) -> Void) {
         super.init(contentRect: NSRect(x: 0, y: 0, width: 520, height: 460),
                    styleMask: [.titled, .closable, .nonactivatingPanel, .utilityWindow], backing: .buffered, defer: true)
         title = "대화 찾기"
@@ -137,7 +161,8 @@ final class PickerPanel: NSPanel {
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         contentView = NSHostingView(rootView: PickerView(model: model, choose: { [weak self] in self?.close(); choose($0) },
-                                                         chooseFolder: { [weak self] in self?.close(); chooseFolder() }))
+                                                         chooseFolder: { [weak self] in self?.close(); chooseFolder() },
+                                                         startNew: { [weak self] in self?.close(); startNew($0) }))
         setContentSize(NSSize(width: 520, height: 460))
     }
 
@@ -167,9 +192,21 @@ final class PickerPanel: NSPanel {
 
     func toggle(owned: Set<String>) {
         if isVisible { return close() }
+        title = "대화 찾기"
+        model.begin(scope: nil)
+        appear(owned: owned)
+    }
+
+    /// 고른 폴더에서 어떤 대화를 이어갈지 묻는다.
+    func ask(_ scope: PickerModel.Scope, found: [Conversation], owned: Set<String>) {
+        close()
+        title = "\((scope.folder as NSString).lastPathComponent) · 어떤 대화를 이어갈까요?"
+        model.begin(scope: scope, found: found)
+        appear(owned: owned)
+    }
+
+    private func appear(owned: Set<String>) {
         model.owned = owned
-        model.query = ""
-        model.selected = nil
         model.reload()
         let timer = Timer(timeInterval: 2, repeats: true) { [weak self] _ in self?.model.reload() }
         RunLoop.main.add(timer, forMode: .common)

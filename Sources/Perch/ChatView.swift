@@ -3,11 +3,13 @@ import SwiftUI
 
 struct ChatView: View {
     @ObservedObject var bird: Bird
+    @ObservedObject private var accounts = Accounts.shared
     @FocusState private var focused: Bool
 
     var body: some View {
         VStack(spacing: 0) {
             header
+            UsageBar(bird: bird)
             Divider()
             conversation
             if let ask = bird.asks.first {
@@ -17,6 +19,8 @@ struct ChatView: View {
             Divider()
             if !bird.queue.isEmpty { queue; Divider() }
             footer
+            // 다른 창에서 이어가는 동안에는 그 창의 옵션을 알 수 없다.
+            if bird.terminal == nil { OptionBar(bird: bird) }
         }
         .frame(minWidth: 320, minHeight: 320)
         .background(Color(nsColor: .windowBackgroundColor))
@@ -30,8 +34,15 @@ struct ChatView: View {
             VStack(alignment: .leading, spacing: 1) {
                 Text(bird.record.title).font(.headline).lineLimit(1)
                 Text(bird.record.topic ?? "\(Species.all[bird.record.species].name) · ~/\(bird.record.config)").font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                if let account = accounts.known[bird.record.config] {
+                    HStack(spacing: 4) {
+                        Text(account.name).lineLimit(1).truncationMode(.middle)
+                        if let plan = account.plan { Text("· \(plan)").fixedSize() }
+                    }
+                    .font(.caption).foregroundStyle(account.loggedIn ? Color.secondary : .orange)
+                }
             }
-            .help("\(bird.record.folder)\n~/\(bird.record.config)")
+            .help(([bird.record.folder, "~/\(bird.record.config)"] + (accounts.known[bird.record.config].map { [[$0.name, $0.plan].compactMap { $0 }.joined(separator: " · ")] } ?? [])).joined(separator: "\n"))
             Spacer()
             Button("크게 보기", systemImage: "arrow.up.left.and.arrow.down.right") { bird.openInTerminal() }
                 .disabled(!bird.canLeave && bird.terminal == nil)
@@ -205,6 +216,8 @@ private struct AskCard: View {
 /// 누르거나 드래그하면 맨 앞으로 오고, 다른 창을 누르면 그 뒤로 가는 평범한 창
 final class ChatWindow: NSWindow {
     private let bird: Bird
+    /// 앱이 크기를 맞추는 동안에는 사용자가 고른 크기로 기억하지 않는다.
+    private var fitting = true
 
     init(bird: Bird) {
         self.bird = bird
@@ -213,10 +226,35 @@ final class ChatWindow: NSWindow {
         title = "Perch"
         isReleasedWhenClosed = false
         contentView = NSHostingView(rootView: ChatView(bird: bird))
-        setContentSize(NSSize(width: 380, height: 460))
+        setContentSize(chosenSize)
+        fitting = false
+        // 끄는 동안에는 저장하지 않고 놓았을 때 한 번 저장한다. 확대나 화면 분할은 끌지 않고도 크기가 바뀐다.
+        for name in [NSWindow.didResizeNotification, NSWindow.didEndLiveResizeNotification] {
+            NotificationCenter.default.addObserver(self, selector: #selector(rememberSize), name: name, object: self)
+        }
     }
 
-    override func becomeKey() { super.becomeKey(); bird.acknowledge() }
+    private var chosenSize: NSSize { NSSize(width: bird.record.chatWidth ?? 380, height: bird.record.chatHeight ?? 460) }
+
+    @objc private func rememberSize(_ note: Notification) {
+        guard !fitting, !inLiveResize || note.name == NSWindow.didEndLiveResizeNotification else { return }
+        let size = contentRect(forFrameRect: frame).size
+        guard size != chosenSize else { return }
+        bird.edit { $0.chatWidth = size.width; $0.chatHeight = size.height }
+    }
+
+    /// ⌘`면 다음, ⇧⌘`면 이전 대화창. 옮겨 갈 창이 없거나 다른 키면 nil.
+    /// 한글 입력 상태에서는 글자가 `₩`로 올 수 있어 키 위치로 알아본다.
+    static func target(for event: NSEvent, from key: NSWindow?, among open: [ChatWindow]) -> ChatWindow? {
+        let flags = event.modifierFlags.intersection([.shift, .command, .control, .option])
+        guard event.type == .keyDown, event.keyCode == 50, flags == .command || flags == [.command, .shift] else { return nil }
+        // 사용량 창처럼 대화창에 붙은 작은 창을 쓰고 있을 수도 있다.
+        guard let now = open.firstIndex(where: { $0 === key || $0 === key?.parent }) else { return open.first }
+        guard open.count > 1 else { return nil }
+        return open[(now + (flags == .command ? 1 : open.count - 1)) % open.count]
+    }
+
+    override func becomeKey() { super.becomeKey(); bird.acknowledge(); Accounts.shared.refresh(bird.record.config); bird.refreshStatus() }
     override func cancelOperation(_ sender: Any?) { close() }
 
     /// SwiftUI 입력칸은 Shift+Enter로 줄을 바꾸지 못해서 여기서 먼저 처리한다.
@@ -234,6 +272,11 @@ final class ChatWindow: NSWindow {
 
     func show(above bird: NSRect, on screen: NSScreen?) {
         if !isVisible, let area = (screen ?? NSScreen.screens.first)?.visibleFrame {
+            // 작은 화면에서는 줄여서 보여주되, 고른 크기는 그대로 기억한다.
+            fitting = true
+            let wanted = frameRect(forContentRect: NSRect(origin: .zero, size: chosenSize)).size
+            setFrame(NSRect(origin: frame.origin, size: NSSize(width: min(wanted.width, area.width), height: min(wanted.height, area.height))), display: false)
+            fitting = false
             var y = bird.maxY - 20
             if y + frame.height > area.maxY { y = bird.minY - frame.height }
             setFrameOrigin(NSPoint(x: min(max(bird.midX - frame.width / 2, area.minX), area.maxX - frame.width),

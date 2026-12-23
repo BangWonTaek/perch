@@ -1,12 +1,15 @@
 #!/bin/bash
-# dist/Perch.app을 만든다.
+# dist/Perch.app을 만든다. 다른 곳에 만들려면 첫 인자로 경로를 넘긴다.
+# UNIVERSAL=1이면 Apple Silicon과 Intel에서 모두 실행되게 만든다.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-swift build -c release
-app=dist/Perch.app
+build=(swift build -c release)
+if [[ ${UNIVERSAL:-} == 1 ]]; then build+=(--arch arm64 --arch x86_64 --scratch-path .build/universal); fi
+"${build[@]}"
+app=${1:-dist/Perch.app}
 rm -rf "$app"
 mkdir -p "$app/Contents/MacOS"
-cp "$(swift build -c release --show-bin-path)/Perch" "$app/Contents/MacOS/Perch"
+cp "$("${build[@]}" --show-bin-path)/Perch" "$app/Contents/MacOS/Perch"
 cat > "$app/Contents/Info.plist" <<'P'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

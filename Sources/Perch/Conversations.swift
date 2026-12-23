@@ -56,6 +56,13 @@ final class ConversationReader {
         return found.sorted { ($0.isLive ? 1 : 0, $0.updated) > ($1.isLive ? 1 : 0, $1.updated) }
     }
 
+    /// 이 폴더에서 이 계정으로 나눈 대화
+    func read(folder: String, config: String) -> [Conversation] {
+        let path = { (text: String) in URL(fileURLWithPath: text).resolvingSymlinksInPath().path }
+        let wanted = path(folder)
+        return read().filter { $0.config == config && path($0.folder) == wanted }
+    }
+
     /// 폴더와 첫 메시지는 앞부분에, 제목은 끝부분에 있다.
     private static func info(of file: URL) -> Info? {
         guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }

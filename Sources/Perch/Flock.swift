@@ -30,8 +30,10 @@ final class Flock {
     private var leaving: [BirdWindow] = []
     private var timers: [Timer] = []
     private var tick = 0
+    private var keyMonitor: Any?
     private var decorator: DecorateWindow?
-    private lazy var picker = PickerPanel(choose: { [weak self] in self?.open($0) }, chooseFolder: { [weak self] in self?.chooseFolder() })
+    private lazy var picker = PickerPanel(choose: { [weak self] in self?.open($0) }, chooseFolder: { [weak self] in self?.chooseFolder() },
+                                          startNew: { [weak self] in self?.start(in: $0.folder, config: $0.config) })
 
     var isEmpty: Bool { members.isEmpty }
     var isWorking: Bool { members.contains { $0.bird.busy } }
@@ -43,6 +45,12 @@ final class Flock {
             let timer = Timer(timeInterval: interval, repeats: true) { _ in action() }
             RunLoop.main.add(timer, forMode: .common)
             timers.append(timer)
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, NSApp.modalWindow == nil,
+                  let next = ChatWindow.target(for: event, from: NSApp.keyWindow, among: self.members.map(\.chat).filter(\.isVisible)) else { return event }
+            next.makeKeyAndOrderFront(nil)
+            return nil
         }
     }
 
@@ -70,7 +78,9 @@ final class Flock {
 
     // MARK: 새 추가와 제거
 
-    func findConversation() { picker.toggle(owned: Set(members.compactMap(\.bird.record.sessionId))) }
+    private var owned: Set<String> { Set(members.compactMap(\.bird.record.sessionId)) }
+
+    func findConversation() { picker.toggle(owned: owned) }
 
     /// 이미 맡은 새가 있으면 그 새를, 없으면 새로 한 마리를 불러 대화를 맡긴다.
     private func open(_ conversation: Conversation) {
@@ -92,8 +102,7 @@ final class Flock {
                     && FileManager.default.fileExists(atPath: NSHomeDirectory() + "/" + name, isDirectory: &isFolder) && isFolder.boolValue
             }.sorted()
         let popup = NSPopUpButton()
-        popup.addItems(withTitles: configs.isEmpty ? [".claude"] : configs)
-        popup.selectItem(withTitle: ".claude")
+        popup.addItems(withTitles: ["터미널과 같은 계정"] + (configs.isEmpty ? [".claude"] : configs))
         let row = NSStackView(views: [NSTextField(labelWithString: "계정(설정 폴더):"), popup])
         row.edgeInsets = NSEdgeInsets(top: 8, left: 16, bottom: 8, right: 16)
         row.frame.size = row.fittingSize
@@ -109,9 +118,29 @@ final class Flock {
         NSApp.activate(ignoringOtherApps: true)
         guard panel.runModal() == .OK, let url = panel.url else { return }
 
+        let picked = popup.indexOfSelectedItem > 0 ? popup.titleOfSelectedItem : nil
+        DispatchQueue.global(qos: .userInitiated).async {
+            let config = picked ?? ShellEnvironment.config(for: url.path)
+            let found = config.map { ConversationReader().read(folder: url.path, config: $0) } ?? []
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                if let config {
+                    if found.isEmpty { return self.start(in: url.path, config: config) }
+                    return self.picker.ask(.init(folder: url.path, config: config), found: found, owned: self.owned)
+                }
+                // 엉뚱한 계정으로 시작하지 않도록 직접 고르게 한다.
+                let alert = NSAlert()
+                alert.messageText = "이 폴더에서 쓸 계정을 알아내지 못했어요"
+                alert.informativeText = "다시 폴더를 고르면서 계정(설정 폴더)을 직접 골라 주세요."
+                alert.runModal()
+            }
+        }
+    }
+
+    private func start(in folder: String, config: String) {
         let id = UUID().uuidString
         let species = Species.pick(for: id, avoiding: Set(members.map(\.bird.record.species)))
-        let member = place(BirdRecord(id: id, folder: url.path, config: popup.titleOfSelectedItem ?? ".claude", species: species))
+        let member = place(BirdRecord(id: id, folder: folder, config: config, species: species))
         save()
         talk(to: member)
     }
@@ -224,7 +253,7 @@ final class Flock {
             menu.addItem(item)
         }
         if !members.isEmpty { menu.addItem(.separator()) }
-        menu.addItem(ActionItem("새 폴더에서 시작…") { [weak self] in self?.chooseFolder() })
+        menu.addItem(ActionItem("폴더에서 시작…") { [weak self] in self?.chooseFolder() })
         let viewers = NSMenu()
         for viewer in Viewer.installed {
             let item = ActionItem(viewer.name) { Viewer.current = viewer }

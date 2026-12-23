@@ -94,6 +94,22 @@ final class PerchTests: XCTestCase {
         XCTAssertEqual(list.map(\.liveStatus), ["waiting", nil])
         XCTAssertTrue(list[0].matches("오류 고쳐"))
         XCTAssertFalse(list[1].matches("결제"))
+
+        // 폴더에서 시작하면 그 계정의 대화만 보여주고, 열려 있는지와 상관없이 가장 최근 것을 미리 고른다.
+        try write(".claude/projects/p/newer.jsonl", [user(home.path, "더 최근")])
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: home.path + "/.claude/projects/p/newer.jsonl")
+        let reader = ConversationReader(home: home)
+        let found = reader.read(folder: home.path + "/", config: ".claude")
+        XCTAssertEqual(found.map(\.id), ["open", "newer"])
+        XCTAssertEqual(reader.read(folder: home.path, config: ".claude-b").map(\.id), ["past"])
+        XCTAssertTrue(reader.read(folder: "/tmp", config: ".claude").isEmpty)
+        let model = PickerModel()
+        model.begin(scope: .init(folder: home.path, config: ".claude"), found: found)
+        XCTAssertEqual(model.selected, "newer")
+        model.show(found)
+        XCTAssertEqual(model.selected, "newer")
+        model.begin(scope: nil)
+        XCTAssertTrue(model.shown.isEmpty)
     }
 
     func testDecorationKeepsOldSavesAndSurvivesRestart() throws {
@@ -112,6 +128,45 @@ final class PerchTests: XCTestCase {
         XCTAssertEqual(saved.look, Look(species: 4, pixel: 5, label: .always, title: "펭이", flipped: true, status: .never))
     }
 
+    /// 셸 설정의 함수가 폴더마다 고르는 계정을 그대로 따른다.
+    func testAccountFollowsShellFunction() throws {
+        let fm = FileManager.default, home = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: home) }
+        for name in ["mine", "work", "odd"] { try fm.createDirectory(at: home.appendingPathComponent(name), withIntermediateDirectories: true) }
+        try """
+        claude() {
+          case $PWD in
+            */mine) CLAUDE_CONFIG_DIR="\(home.path)/.claude-mine" command claude "$@";;
+            */odd) CLAUDE_CONFIG_DIR=/elsewhere/config command claude "$@";;
+            *) command claude "$@";;
+          esac
+        }
+        """.write(to: home.appendingPathComponent(".zshrc"), atomically: true, encoding: .utf8)
+        func config(_ name: String) -> String? {
+            ShellEnvironment.config(for: home.path + "/" + name, home: home.path, extra: ["SHELL": "/bin/zsh", "ZDOTDIR": home.path])
+        }
+        XCTAssertEqual(config("mine"), ".claude-mine")
+        XCTAssertEqual(config("work"), ".claude")
+        XCTAssertNil(config("odd"))
+    }
+
+    /// PERCH_ACCOUNT_FOLDERS=폴더:폴더 로 이 맥의 실제 셸 설정을 확인한다.
+    func testAccountWithRealShell() throws {
+        guard let folders = ProcessInfo.processInfo.environment["PERCH_ACCOUNT_FOLDERS"] else { throw XCTSkip("PERCH_ACCOUNT_FOLDERS 없음") }
+        for folder in folders.split(separator: ":") { print("ACCOUNT", folder, ShellEnvironment.config(for: String(folder)) ?? "nil") }
+    }
+
+    func testAccountShowsEmailAndPlan() throws {
+        func account(_ json: String) throws -> Account { try JSONDecoder().decode(Account.self, from: Data(json.utf8)) }
+        let max = try account(#"{"loggedIn":true,"authMethod":"claude.ai","email":"a@b.c","subscriptionType":"max","planTier":"max_20x"}"#)
+        XCTAssertEqual(max.name, "a@b.c")
+        XCTAssertEqual(max.plan, "Max 20x")
+        XCTAssertEqual(try account(#"{"loggedIn":true,"email":"a@b.c","subscriptionType":"pro"}"#).plan, "Pro")
+        let out = try account(#"{"loggedIn":false,"authMethod":"none"}"#)
+        XCTAssertEqual(out.name, "로그인이 필요해요")
+        XCTAssertNil(out.plan)
+    }
+
     func testAutoModeAccountDecidesBashItself() throws {
         let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString), store = Permission.store
         defer { try? FileManager.default.removeItem(at: home); Permission.store = store }
@@ -122,6 +177,91 @@ final class PerchTests: XCTestCase {
         XCTAssertTrue(Permission.allowsBash(config: ".claude-other", home: home.path))
         Permission.bashWithoutAsking = false
         XCTAssertFalse(Permission.allowsBash(config: ".claude-other", home: home.path))
+    }
+
+    func testCommandBacktickCyclesChatWindows() throws {
+        let windows = (0..<3).map { _ in ChatWindow(bird: Bird(record: BirdRecord(folder: "/tmp", species: 0))) }
+        func target(_ flags: NSEvent.ModifierFlags, from key: NSWindow?, among open: [ChatWindow], code: UInt16 = 50) throws -> ChatWindow? {
+            let event = try XCTUnwrap(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0, context: nil,
+                                                       characters: "₩", charactersIgnoringModifiers: "₩", isARepeat: false, keyCode: code))
+            return ChatWindow.target(for: event, from: key, among: open)
+        }
+        XCTAssertTrue(try target(.command, from: windows[0], among: windows) === windows[1])
+        XCTAssertTrue(try target(.command, from: windows[2], among: windows) === windows[0])
+        XCTAssertTrue(try target([.command, .shift], from: windows[0], among: windows) === windows[2])
+        XCTAssertTrue(try target(.command, from: nil, among: windows) === windows[0])
+        XCTAssertNil(try target(.command, from: windows[0], among: [windows[0]]))
+        XCTAssertNil(try target([], from: windows[0], among: windows))
+        XCTAssertNil(try target(.command, from: windows[0], among: windows, code: 0))
+    }
+
+    func testChatWindowRemembersSize() throws {
+        let bird = Bird(record: BirdRecord(folder: "/tmp", species: 0))
+        var saves = 0
+        bird.onRecordChange = { saves += 1 }
+        func size(_ window: NSWindow) -> NSSize { window.contentRect(forFrameRect: window.frame).size }
+        let window = ChatWindow(bird: bird)
+        XCTAssertEqual(size(window), NSSize(width: 380, height: 460))
+        XCTAssertEqual(saves, 0)
+        window.setContentSize(NSSize(width: 700, height: 620))
+        XCTAssertEqual(saves, 1)
+        let area = try XCTUnwrap(NSScreen.screens.first).visibleFrame.size
+        for _ in 0..<2 {
+            window.show(above: NSRect(x: 200, y: 200, width: 50, height: 50), on: nil)
+            XCTAssertEqual(size(window).width, min(700, area.width))
+            window.close()
+        }
+        // 화면보다 크게 기억된 창은 줄여 보여주지만 기억은 바꾸지 않는다.
+        bird.edit { $0.chatWidth = 9000 }
+        window.show(above: .zero, on: nil)
+        XCTAssertEqual(window.frame.width, area.width)
+        XCTAssertEqual(bird.record.chatWidth, 9000)
+        window.close()
+        bird.edit { $0.chatWidth = 700 }
+        // 앱을 다시 켠 것처럼 저장된 기록에서 새로 만든다.
+        let saved = try JSONDecoder().decode(BirdRecord.self, from: JSONEncoder().encode(bird.record))
+        XCTAssertEqual(size(ChatWindow(bird: Bird(record: saved))), NSSize(width: 700, height: 620))
+    }
+
+    func testStatusReplies() throws {
+        func events(_ json: String) -> [StreamEvent] { StreamEvent.parse(Data(json.utf8)) }
+        var status = ClaudeStatus()
+        for json in [
+            #"{"type":"control_response","response":{"subtype":"success","request_id":"perch-status:initialize","response":{"current_permission_mode":"plan","models":[{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default"},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":["low","high"],"supportsAutoMode":true},{"value":"old","displayName":"Old","overflow":true}]}}}"#,
+            #"{"type":"control_response","response":{"subtype":"success","request_id":"perch-status:get_settings","response":{"applied":{"model":"claude-opus-5-6","effort":"high"}}}}"#,
+            #"{"type":"control_response","response":{"subtype":"success","request_id":"perch-status:get_context_usage","response":{"totalTokens":195759,"maxTokens":1000000,"percentage":20,"categories":[{"name":"Messages","tokens":1224,"kind":"used"},{"name":"Free space","tokens":9,"kind":"free"}]}}}"#,
+            #"{"type":"control_response","response":{"subtype":"error","request_id":"perch-status:get_context_usage","error":"Unsupported"}}"#,
+        ] {
+            guard case .status(let kind, let body)? = events(json).first else { return XCTFail(json) }
+            status.apply(kind, body)
+        }
+        XCTAssertEqual(status.entry(nil)?.name, "Opus 5.6")
+        XCTAssertEqual(status.entry("old")?.older, true)
+        XCTAssertEqual(status.effort, "high")
+        XCTAssertEqual(status.mode, "plan")
+        XCTAssertEqual(status.context, .init(used: 195759, limit: 1_000_000, percent: 20, parts: [.init(name: "Messages", tokens: 1224)]))
+        XCTAssertTrue(events(#"{"type":"control_response","response":{"subtype":"success","request_id":"other"}}"#).isEmpty)
+        guard case .mode("acceptEdits")? = events(#"{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}"#).first else { return XCTFail() }
+
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(#"{"rate_limits":{"limits":[{"kind":"session","percent":3,"severity":"normal","resets_at":"2026-12-23T09:30:00+00:00","scope":null},{"kind":"weekly_scoped","percent":80,"severity":"warning","resets_at":"2026-12-24T00:00:00.123+00:00","scope":{"model":{"display_name":"Fable"}}}]},"behaviors":{"day":{"request_count":226,"session_count":6,"recommendations":[{"pct":58,"title":"Start fresh","detail":"run /clear"}],"skills":[],"mcp_servers":[{"name":"chrome","pct":8},{"name":"Notion","pct":4}]}}}"#.utf8)) as? [String: Any])
+        let usage = try XCTUnwrap(Usage(body))
+        XCTAssertEqual(usage.limits.map(\.name), ["현재 세션 (5시간)", "이번 주 (Fable)"])
+        XCTAssertEqual(usage.limits.map(\.warning), [false, true])
+        XCTAssertFalse(usage.limits.contains { $0.resets == nil })
+        XCTAssertEqual(usage.day, .init(requests: 226, sessions: 6, tips: [.init(percent: 58, title: "Start fresh", detail: "run /clear")], tops: ["많이 쓴 MCP 서버: chrome 8%, Notion 4%"]))
+        XCTAssertNil(usage.week)
+        let now = try XCTUnwrap(Usage.date("2026-12-23T06:59:00+00:00"))
+        XCTAssertEqual(usage.limits.map { $0.elapsed(now: now) }, ["5시간 중 2시간 29분 지남", nil])
+        XCTAssertEqual(Usage.Limit(kind: "weekly_all", percent: 1, warning: false, resets: now.addingTimeInterval(3600)).elapsed(now: now), "7일 중 7일째")
+        XCTAssertNil(Usage([:]))
+    }
+
+    func testOptionsArePassedOnlyWhenChosen() {
+        XCTAssertEqual(LaunchOptions().arguments, [])
+        XCTAssertEqual(LaunchOptions(allowsBash: true, model: "opus", effort: "high", mode: "acceptEdits").arguments,
+                       ["--allowedTools", "Bash", "--model", "opus", "--effort", "high", "--permission-mode", "acceptEdits"])
+        XCTAssertFalse(Permission.allowsBash(config: ".claude", mode: "plan"))
+        XCTAssertFalse(Permission.allowsBash(config: ".claude", mode: "auto"))
     }
 
     func testStatusBubbleFollowsSetting() {

@@ -5,6 +5,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // 두 개가 함께 켜지면 서로의 새 목록을 덮어쓴다.
+        if let id = Bundle.main.bundleIdentifier,
+           let other = NSRunningApplication.runningApplications(withBundleIdentifier: id).first(where: { $0 != .current }) {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "Perch가 이미 켜져 있어요"
+            alert.informativeText = "먼저 켜진 Perch를 써 주세요. 이 앱으로 바꾸려면 메뉴 막대에서 먼저 종료하세요.\n\(other.bundleURL?.path ?? "")"
+            alert.runModal()
+            return NSApp.terminate(nil)
+        }
         signal(SIGPIPE, SIG_IGN)
         DispatchQueue.global().async { _ = ShellEnvironment.path }
         NSApp.mainMenu = editMenu()

@@ -35,6 +35,13 @@ struct BirdRecord: Codable, Identifiable {
     var label: Display?
     var flipped: Bool?
     var status: Display?
+    /// 대화창에서 고른 Claude Code 옵션. 없으면 계정 설정을 따른다.
+    var model: String?
+    var effort: String?
+    var mode: String?
+    /// 사용자가 바꾼 대화창 크기
+    var chatWidth: Double?
+    var chatHeight: Double?
 
     var folderName: String { (folder as NSString).lastPathComponent }
     var title: String { name ?? folderName }
@@ -102,6 +109,7 @@ final class Bird: ObservableObject {
     /// 같은 대화를 터미널에서 열어두었을 때의 세션
     @Published private(set) var terminal: Session?
     @Published private(set) var openingTerminal = false
+    @Published private(set) var status = ClaudeStatus()
     @Published var draft = ""
 
     var onRecordChange: () -> Void = {}
@@ -112,6 +120,9 @@ final class Bird: ObservableObject {
     private let model: String?
     private var process: ClaudeProcess?
     private var stopping: ClaudeProcess?
+    /// 일하는 중이 아닐 때 상태만 물어보고 끝내는 실행
+    private var probe: ClaudeProcess?
+    private var lastStatus = Date.distantPast
     private var afterStop: (() -> Void)?
     private var unseenDone = false
     private var lastActivity = Date()
@@ -181,7 +192,7 @@ final class Bird: ObservableObject {
         acknowledge()
         working = true
         lastActivity = Date()
-        if let process, agents.isEmpty, process.allowsBash != Permission.allowsBash(config: record.config) {
+        if let process, agents.isEmpty, process.options != options {
             stopProcess { [weak self] in self?.deliver(text) }
         } else {
             deliver(text)
@@ -199,6 +210,51 @@ final class Bird: ObservableObject {
 
     private var savedSession: String? {
         record.sessionId.flatMap { Transcript.url(session: $0, config: record.config) == nil ? nil : $0 }
+    }
+
+    private var options: LaunchOptions {
+        LaunchOptions(allowsBash: Permission.allowsBash(config: record.config, mode: record.mode),
+                      model: record.model ?? model, effort: record.effort, mode: record.mode)
+    }
+
+    /// 실행할 때 정해지는 값이라, 켜져 있던 실행은 끝내고 다음 말부터 새 옵션으로 이어간다.
+    func changeOptions(_ change: (inout BirdRecord) -> Void) {
+        guard canLeave else { return }
+        edit(change)
+        stopProcess { [weak self] in self?.refreshStatus(force: true) }
+    }
+
+    /// 모델, 컨텍스트, 한도를 다시 묻는다. 실행 중인 것이 없으면 잠깐 켜서 물어보고 끝낸다.
+    func refreshStatus(force: Bool = false) {
+        guard force || Date().timeIntervalSince(lastStatus) >= 60 else { return }
+        if let process {
+            lastStatus = Date()
+            process.askStatus(["get_settings", "get_context_usage"] + (Accounts.shared.shouldAskUsage(record.config) ? ["get_usage"] : []))
+            return
+        }
+        guard stopping == nil, !openingTerminal else { return }
+        lastStatus = Date()
+        if let old = probe { probe = nil; old.kill() }
+        let new = ClaudeProcess()
+        var left = Set(ClaudeStatus.requests)
+        if !Accounts.shared.shouldAskUsage(record.config) { left.remove("get_usage") }
+        new.onEvent = { [weak self, weak new] event in
+            guard let self, let new, self.probe === new, case .status(let kind, let body) = event else { return }
+            self.apply(kind, body)
+            left.remove(kind)
+            if left.isEmpty { self.probe = nil; new.stop() }
+        }
+        new.onExit = { [weak self, weak new] _ in if let self, self.probe === new { self.probe = nil } }
+        guard (try? new.start(folder: record.folder, config: record.config, resume: savedSession, options: options, probe: true)) != nil else { return }
+        probe = new
+        new.askStatus(ClaudeStatus.requests.filter(left.contains))
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self, weak new] in
+            if let self, let new, self.probe === new { self.probe = nil; new.kill() }
+        }
+    }
+
+    private func apply(_ kind: String, _ body: [String: Any]) {
+        if kind == "get_usage" { Accounts.shared.setUsage(body, for: record.config) } else { status.apply(kind, body) }
     }
 
     private func launch() throws -> ClaudeProcess {
@@ -221,12 +277,21 @@ final class Bird: ObservableObject {
                 if self.working { self.finish(error: errorOutput.isEmpty ? "Claude Code가 갑자기 종료됐어요." : errorOutput) }
             }
         }
-        try new.start(folder: record.folder, config: record.config, resume: savedSession, model: model)
+        try new.start(folder: record.folder, config: record.config, resume: savedSession, options: options)
         process = new
         return new
     }
 
     private func handle(_ event: StreamEvent) {
+        switch event {
+        case .status(let kind, let body): return apply(kind, body)
+        case .mode(let mode):
+            status.mode = mode
+            // 계획을 승인해 계획 모드가 끝났으면 다음에 켤 때도 그대로 둔다.
+            if record.mode != nil, record.mode != mode { edit { $0.mode = mode } }
+            return
+        default: break
+        }
         lastActivity = Date()
         switch event {
         case .session(let id):
@@ -243,6 +308,7 @@ final class Bird: ObservableObject {
         case .agents(let running): agents = running
         case .askCancelled(let id): asks.removeAll { $0.id == id }
         case .finished(let error): finish(error: error)
+        case .status, .mode: break
         }
     }
 
@@ -251,6 +317,8 @@ final class Bird: ObservableObject {
         working = false
         asks = []
         lastActivity = Date()
+        lastStatus = .distantPast
+        if process != nil, isBeingWatched() { refreshStatus() }
         if error == nil, !queue.isEmpty {
             // 에이전트의 보고가 바로 이어지면 그 차례가 끝난 뒤에 시킨다. 멈췄거나 실패했으면 사용자가 이어서 시킬 때까지 기다린다.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.sendNext() }
@@ -281,10 +349,15 @@ final class Bird: ObservableObject {
 
     func startOver() {
         guard canLeave else { return }
-        stopProcess {}
+        // 대화를 비운 다음에 물어봐야 새 대화의 컨텍스트가 나온다.
+        stopProcess { [weak self] in
+            DispatchQueue.main.async { if let self, self.isBeingWatched() { self.refreshStatus(force: true) } }
+        }
         record.sessionId = nil
         record.topic = nil
         messages = []
+        status.context = nil
+        lastStatus = .distantPast
         acknowledge()
         onRecordChange()
     }
@@ -298,7 +371,7 @@ final class Bird: ObservableObject {
         running.stop()
     }
 
-    func shutDown() { process?.kill(); stopping?.kill() }
+    func shutDown() { process?.kill(); stopping?.kill(); probe?.kill() }
 
     // MARK: 터미널에서 크게 보기
 
@@ -372,7 +445,7 @@ final class Bird: ObservableObject {
             onRecordChange()
             session = "--session-id " + q(id)
         }
-        return "cd \(q(record.folder)) && \(account) \(q(claude)) \(session)"
+        return "cd \(q(record.folder)) && \(account) \(q(claude)) \(session)" + options.chosen.map { " " + q($0) }.joined()
     }
 
     private func show(_ result: Terminal.Result) {
