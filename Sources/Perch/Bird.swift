@@ -214,6 +214,7 @@ final class Bird: ObservableObject {
 
     private var options: LaunchOptions {
         LaunchOptions(allowsBash: Permission.allowsBash(config: record.config, mode: record.mode),
+                      chrome: LaunchOptions.usesChrome(config: record.config),
                       model: record.model ?? model, effort: record.effort, mode: record.mode)
     }
 
@@ -252,6 +253,16 @@ final class Bird: ObservableObject {
             if let self, let new, self.probe === new { self.probe = nil; new.kill() }
         }
     }
+
+    /// 대화창이 보이는 동안 계속 불린다. 일하는 중이면 컨텍스트도 1분마다, 답변이 끝나면 바로 다시 묻는다.
+    /// 쉬는 동안에는 컨텍스트가 바뀌지 않으므로 묻지 않는다. 한도를 대신 물어볼 실행이 있는지 돌려준다.
+    func keepStatusFresh() -> Bool {
+        guard process != nil else { return false }
+        if busy || lastStatus == .distantPast { refreshStatus() }
+        return true
+    }
+
+    func askUsage() { process?.askStatus(["get_usage"]) }
 
     private func apply(_ kind: String, _ body: [String: Any]) {
         if kind == "get_usage" { Accounts.shared.setUsage(body, for: record.config) } else { status.apply(kind, body) }
@@ -318,7 +329,6 @@ final class Bird: ObservableObject {
         asks = []
         lastActivity = Date()
         lastStatus = .distantPast
-        if process != nil, isBeingWatched() { refreshStatus() }
         if error == nil, !queue.isEmpty {
             // 에이전트의 보고가 바로 이어지면 그 차례가 끝난 뒤에 시킨다. 멈췄거나 실패했으면 사용자가 이어서 시킬 때까지 기다린다.
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.sendNext() }

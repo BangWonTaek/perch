@@ -3,6 +3,7 @@ import SwiftUI
 /// 새마다 고른 Claude Code 옵션. 고르지 않은 것은 넘기지 않아 그 계정의 설정을 따른다.
 struct LaunchOptions: Equatable {
     var allowsBash = false
+    var chrome = false
     var model: String?
     var effort: String?
     var mode: String?
@@ -10,7 +11,14 @@ struct LaunchOptions: Equatable {
     var chosen: [String] {
         (model.map { ["--model", $0] } ?? []) + (effort.map { ["--effort", $0] } ?? []) + (mode.map { ["--permission-mode", $0] } ?? [])
     }
-    var arguments: [String] { (allowsBash ? ["--allowedTools", "Bash"] : []) + chosen }
+    var arguments: [String] { (allowsBash ? ["--allowedTools", "Bash"] : []) + (chrome ? ["--chrome"] : []) + chosen }
+
+    /// 이 계정이 `/chrome`에서 "기본으로 사용"을 켰는지. 터미널과 달리 `claude -p`는 이 설정을 따르지 않아서 직접 넘겨야 한다.
+    static func usesChrome(config: String, home: String = NSHomeDirectory()) -> Bool {
+        let file = config == ".claude" ? "\(home)/.claude.json" : "\(home)/\(config)/.claude.json"
+        let settings = (try? Data(contentsOf: URL(fileURLWithPath: file))).flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+        return settings?["claudeInChromeDefaultEnabled"] as? Bool ?? false
+    }
 }
 
 /// Claude Code가 알려준 지금 상태. `/model`, `/context`에 나오는 것과 같은 값이다.
@@ -75,6 +83,7 @@ struct Usage: Equatable {
     var limits: [Limit]
     var day: Share?
     var week: Share?
+    var read = Date()
 
     init?(_ body: [String: Any]) {
         guard let list = (body["rate_limits"] as? [String: Any])?["limits"] as? [[String: Any]] else { return nil }
@@ -163,7 +172,10 @@ struct UsageBar: View {
 
     var body: some View {
         if bird.status.context != nil || usage != nil {
-            Button { open = true; bird.refreshStatus() } label: {
+            Button {
+                open = true
+                if Accounts.shared.shouldAskUsage(bird.record.config, every: 10) { Accounts.shared.readUsage(bird.record.config) }
+            } label: {
                 HStack(spacing: 10) {
                     if let c = bird.status.context { meter("컨텍스트", c.percent, c.percent >= 80) }
                     if let l = usage?.percent("session") { meter("5시간", l.percent, l.warning) }
@@ -238,7 +250,12 @@ struct UsageDetail: View {
                 }
             }
         }
-        .padding(14).frame(width: 330)
+        .overlay(alignment: .bottomTrailing) {
+            if let usage {
+                Text("한도 확인 \(usage.read.formatted(date: .omitted, time: .standard)) · 1분마다").font(.caption2).foregroundStyle(.tertiary).offset(y: 12)
+            }
+        }
+        .padding(14).padding(.bottom, 6).frame(width: 330)
     }
 
     /// 제안 문구는 Claude Code가 준 그대로 보여준다.

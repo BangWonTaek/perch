@@ -54,7 +54,7 @@ final class Flock {
         }
     }
 
-    func shutDown() { members.forEach { $0.bird.shutDown() } }
+    func shutDown() { members.forEach { $0.bird.shutDown() }; Accounts.shared.shutDown() }
 
     private func save() {
         if let data = try? JSONEncoder().encode(members.map(\.bird.record)) { UserDefaults.standard.set(data, forKey: key) }
@@ -74,6 +74,16 @@ final class Flock {
         guard !members.isEmpty else { return }
         let sessions = reader.read()
         members.forEach { $0.bird.update(sessions: sessions) }
+        refreshShown()
+    }
+
+    /// 대화창이 화면에 보이는 동안 사용량을 새로 고친다. 닫혔거나 완전히 가려진 창은 묻지 않는다.
+    private func refreshShown() {
+        let shown = members.filter { $0.chat.isVisible && $0.chat.occlusionState.contains(.visible) }.map(\.bird)
+        let running = shown.filter { $0.keepStatusFresh() }
+        for config in Set(shown.map(\.record.config)) where Accounts.shared.shouldAskUsage(config) {
+            if let bird = running.first(where: { $0.record.config == config }) { bird.askUsage() } else { Accounts.shared.readUsage(config) }
+        }
     }
 
     // MARK: 새 추가와 제거

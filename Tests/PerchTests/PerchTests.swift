@@ -256,6 +256,28 @@ final class PerchTests: XCTestCase {
         XCTAssertNil(Usage([:]))
     }
 
+    func testUsageIsAskedOncePerMinutePerAccount() {
+        let accounts = Accounts(), now = Date()
+        XCTAssertTrue(accounts.shouldAskUsage(".claude", now: now))
+        XCTAssertFalse(accounts.shouldAskUsage(".claude", now: now.addingTimeInterval(59)))
+        XCTAssertTrue(accounts.shouldAskUsage(".claude-b", now: now))
+        XCTAssertTrue(accounts.shouldAskUsage(".claude", every: 10, now: now.addingTimeInterval(11)))
+        XCTAssertFalse(accounts.shouldAskUsage(".claude", now: now.addingTimeInterval(60)))
+        XCTAssertTrue(accounts.shouldAskUsage(".claude", now: now.addingTimeInterval(71)))
+    }
+
+    func testChromeFollowsAccountSetting() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        try FileManager.default.createDirectory(at: home.appendingPathComponent(".claude-b"), withIntermediateDirectories: true)
+        try #"{"claudeInChromeDefaultEnabled":true}"#.write(to: home.appendingPathComponent(".claude.json"), atomically: true, encoding: .utf8)
+        try #"{"claudeInChromeDefaultEnabled":false}"#.write(to: home.appendingPathComponent(".claude-b/.claude.json"), atomically: true, encoding: .utf8)
+        XCTAssertTrue(LaunchOptions.usesChrome(config: ".claude", home: home.path))
+        XCTAssertFalse(LaunchOptions.usesChrome(config: ".claude-b", home: home.path))
+        XCTAssertFalse(LaunchOptions.usesChrome(config: ".claude-none", home: home.path))
+        XCTAssertEqual(LaunchOptions(chrome: true).arguments, ["--chrome"])
+    }
+
     func testOptionsArePassedOnlyWhenChosen() {
         XCTAssertEqual(LaunchOptions().arguments, [])
         XCTAssertEqual(LaunchOptions(allowsBash: true, model: "opus", effort: "high", mode: "acceptEdits").arguments,

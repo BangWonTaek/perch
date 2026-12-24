@@ -42,9 +42,11 @@ final class Accounts: ObservableObject {
     private var reading: Set<String> = []
     private var usageAsked: [String: Date] = [:]
 
-    /// 한도는 같은 계정의 새들이 함께 쓰므로 1분에 한 번만 묻는다.
-    func shouldAskUsage(_ config: String, now: Date = Date()) -> Bool {
-        if let last = usageAsked[config], now.timeIntervalSince(last) < 60 { return false }
+    private var probes: [String: ClaudeProcess] = [:]
+
+    /// 한도는 같은 계정의 새들이 함께 쓰므로 1분에 한 번만 묻는다. 자세히 창을 열 때는 더 자주 물어도 된다.
+    func shouldAskUsage(_ config: String, every seconds: Double = 60, now: Date = Date()) -> Bool {
+        if let last = usageAsked[config], now.timeIntervalSince(last) < seconds { return false }
         usageAsked[config] = now
         return true
     }
@@ -52,6 +54,27 @@ final class Accounts: ObservableObject {
     func setUsage(_ body: [String: Any], for config: String) {
         if let new = Usage(body) { usage[config] = new }
     }
+
+    /// 이 계정으로 실행 중인 새가 없을 때, 대화 없이 잠깐 켜서 한도만 묻는다.
+    func readUsage(_ config: String) {
+        guard probes[config] == nil else { return }
+        let new = ClaudeProcess()
+        new.onEvent = { [weak self, weak new] event in
+            guard let self, let new, self.probes[config] === new, case .status("get_usage", let body) = event else { return }
+            self.setUsage(body, for: config)
+            self.probes[config] = nil
+            new.stop()
+        }
+        new.onExit = { [weak self, weak new] _ in if let self, self.probes[config] === new { self.probes[config] = nil } }
+        guard (try? new.start(folder: NSHomeDirectory(), config: config, resume: nil, options: LaunchOptions(), probe: true)) != nil else { return }
+        probes[config] = new
+        new.askStatus(["get_usage"])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self, weak new] in
+            if let self, let new, self.probes[config] === new { self.probes[config] = nil; new.kill() }
+        }
+    }
+
+    func shutDown() { probes.values.forEach { $0.kill() } }
 
     func refresh(_ config: String) {
         guard reading.insert(config).inserted else { return }

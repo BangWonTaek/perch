@@ -200,9 +200,10 @@ final class ClaudeProcess {
             throw NSError(domain: "Perch", code: 1, userInfo: [NSLocalizedDescriptionKey: "claude 명령을 찾지 못했어요."])
         }
         self.options = options
+        if probe { self.options.chrome = false }
         process.executableURL = URL(fileURLWithPath: claude)
         process.arguments = ["-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--permission-prompt-tool", "stdio"]
-            + options.arguments + (resume.map { ["--resume", $0] } ?? [])
+            + self.options.arguments + (resume.map { ["--resume", $0] } ?? [])
             // 상태만 물어볼 때는 훅과 MCP를 켜지 않고 대화 파일에도 쓰지 않는다.
             + (probe ? ["--no-session-persistence", "--strict-mcp-config", "--settings", #"{"disableAllHooks":true}"#] : [])
         process.currentDirectoryURL = URL(fileURLWithPath: folder)
