@@ -31,7 +31,6 @@ final class Flock {
     private var timers: [Timer] = []
     private var tick = 0
     private var keyMonitor: Any?
-    private var clickMonitors: [Any] = []
     private var decorator: DecorateWindow?
     private lazy var picker = PickerPanel(choose: { [weak self] in self?.open($0) }, chooseFolder: { [weak self] in self?.chooseFolder() },
                                           startNew: { [weak self] in self?.start(in: $0.folder, config: $0.config) })
@@ -41,20 +40,7 @@ final class Flock {
         didSet {
             guard seeThrough != oldValue else { return }
             for member in members { if seeThrough { member.window.becomeSeeThrough() } else { member.window = member.window.renewed() } }
-            clickMonitors.forEach(NSEvent.removeMonitor)
-            clickMonitors = []
-            guard seeThrough else { return }
-            // 클릭이 새 창에 오지 않으므로 따로 지켜본다. 다른 앱의 클릭과 Perch 대화창의 클릭은 따로 온다. 마우스는 권한 없이 볼 수 있다.
-            clickMonitors = [
-                NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in self?.remindShortcut() },
-                NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in self?.remindShortcut(); return event },
-            ].compactMap { $0 }
         }
-    }
-
-    private func remindShortcut() {
-        let point = NSEvent.mouseLocation
-        members.last { $0.window.covers(point) }?.window.remindShortcut()
     }
 
     var isEmpty: Bool { members.isEmpty }
@@ -84,7 +70,17 @@ final class Flock {
         if let data = try? JSONEncoder().encode(members.map(\.bird.record)) { UserDefaults.standard.set(data, forKey: key) }
     }
 
+    /// 투명할 때 마우스가 올라간 새 하나만 단축키를 알려준다.
+    private func hintShortcut() {
+        let mouse = NSEvent.mouseLocation
+        var found = false
+        for window in members.reversed().map(\.window) {
+            if found { window.bird.hover(at: nil) } else { found = window.hover(atScreen: mouse) }
+        }
+    }
+
     private func animate() {
+        if seeThrough { hintShortcut() }
         for member in members { member.window.bird.mood = member.bird.mood() }
         // 일하는 새는 두 배로 빠르게 달린다. 시스템에서 동작 줄이기를 켰으면 천천히 움직인다.
         tick += 1

@@ -95,19 +95,17 @@ final class PerchTests: XCTestCase {
         XCTAssertTrue(bird.faded)
         XCTAssertNil(bird.bubble)
         XCTAssertEqual(hits(), [false, false])
-        // 누른 자리에 새가 있으면 단축키를 잠깐 알려준다. 그동안에도 클릭은 뒤로 넘어간다.
-        XCTAssertTrue(window.covers(NSPoint(x: frame.midX, y: frame.minY + 20)))
-        XCTAssertFalse(window.covers(NSPoint(x: frame.minX + 5, y: frame.minY + 20)))
-        window.remindShortcut(for: 0.6)
-        XCTAssertEqual(bird.bubble?.contains("⌃⌥H"), true)
+        // 마우스를 올리면 상태는 거치지 않고 바로 단축키를 알려준다. 그동안에도 클릭은 뒤로 넘어간다.
+        XCTAssertFalse(window.hover(atScreen: NSPoint(x: frame.minX + 5, y: frame.minY + 20)))
+        XCTAssertNil(bird.bubble)
+        XCTAssertTrue(window.hover(atScreen: NSPoint(x: frame.midX, y: frame.minY + 20)))
+        XCTAssertEqual(bird.bubble, "⌃⌥H를 누르면 돌아와요")
         XCTAssertEqual(hits(), [false, false])
+        XCTAssertEqual(bird.bubble, "⌃⌥H를 누르면 돌아와요")
         if let path = ProcessInfo.processInfo.environment["PERCH_SHOT"], let rep = bird.bitmapImageRepForCachingDisplay(in: bird.bounds) {
             bird.cacheDisplay(in: bird.bounds, to: rep)
             try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
         }
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
-        XCTAssertNil(bird.bubble)
-        window.remindShortcut()
         window = window.renewed()
         XCTAssertEqual(window.frame, frame)
         XCTAssertTrue(window.bird === bird && bird.window === window)

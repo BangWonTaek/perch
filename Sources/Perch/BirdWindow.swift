@@ -11,7 +11,7 @@ final class BirdView: NSView {
     var look: Look { didSet { if look != oldValue { needsDisplay = true } } }
     var mood: Mood = .idle { didSet { if mood != oldValue { needsDisplay = true } } }
     var notice: String? { didSet { needsDisplay = true } }
-    /// 옅게 그린다. 안내 말풍선(`notice`)만은 읽을 수 있게 또렷이 둔다.
+    /// 옅게 그린다. 마우스를 올리면 상태 대신 돌아오는 단축키를 또렷하게 알려준다.
     var faded = false { didSet { needsDisplay = true } }
     var frameIndex = 0 { didSet { needsDisplay = true } }
     var onClick: () -> Void = {}
@@ -36,6 +36,7 @@ final class BirdView: NSView {
     var bubble: String? {
         if let notice { return notice }
         if hovering {
+            if faded { return "⌃⌥H를 누르면 돌아와요" }
             let parts = (look.label == .hover ? [look.title] : []) + (look.status != .never ? [mood.label] : [])
             if !parts.isEmpty { return parts.joined(separator: " · ") }
         }
@@ -74,10 +75,10 @@ final class BirdView: NSView {
             context.setAlpha(0.25)
             context.beginTransparencyLayer(auxiliaryInfo: nil)
             drawBird()
-            if notice == nil, let bubble { drawBubble(bubble) }
+            if !hovering, let bubble { drawBubble(bubble) }
             context.endTransparencyLayer()
             context.restoreGState()
-            if let notice { drawBubble(notice) }
+            if hovering, let bubble { drawBubble(bubble) }
         } else {
             drawBird()
             if let bubble { drawBubble(bubble) }
@@ -161,9 +162,10 @@ final class BirdView: NSView {
 
     override func menu(for event: NSEvent) -> NSMenu? { makeMenu() }
 
-    override func mouseEntered(with event: NSEvent) { hover(at: convert(event.locationInWindow, from: nil)) }
-    override func mouseMoved(with event: NSEvent) { hover(at: convert(event.locationInWindow, from: nil)) }
-    override func mouseExited(with event: NSEvent) { hover(at: nil) }
+    // 투명할 때는 마우스 이벤트가 온다는 보장이 없어 `Flock`이 마우스 자리를 직접 확인한다.
+    override func mouseEntered(with event: NSEvent) { if !faded { hover(at: convert(event.locationInWindow, from: nil)) } }
+    override func mouseMoved(with event: NSEvent) { if !faded { hover(at: convert(event.locationInWindow, from: nil)) } }
+    override func mouseExited(with event: NSEvent) { if !faded { hover(at: nil) } }
 
     func hover(at point: NSPoint?) {
         let inside = point.map { p in touchAreas.contains { $0.contains(p) } } ?? false
@@ -193,7 +195,6 @@ final class BirdView: NSView {
 
 final class BirdWindow: NSPanel {
     let bird: BirdView
-    private var reminder: DispatchWorkItem?
 
     convenience init(look: Look) { self.init(bird: BirdView(look: look)) }
 
@@ -218,27 +219,18 @@ final class BirdWindow: NSPanel {
         bird.hover(at: nil)
     }
 
-    /// 화면의 이 자리에 새나 말풍선이 있는지
-    func covers(_ point: NSPoint) -> Bool {
+    /// 화면의 이 자리에 마우스가 있을 때처럼 반응한다. 새나 말풍선이 있는 자리인지 돌려준다.
+    @discardableResult func hover(atScreen point: NSPoint) -> Bool {
         let inside = bird.convert(convertPoint(fromScreen: point), from: nil)
+        bird.hover(at: inside)
         return bird.touchAreas.contains { $0.contains(inside) }
-    }
-
-    /// 투명할 때 새를 누르면 돌아오는 방법을 잠깐 알려준다.
-    func remindShortcut(for seconds: Double = 2.5) {
-        bird.notice = "⌃⌥H를 누르면 돌아와요"
-        reminder?.cancel()
-        let work = DispatchWorkItem { [weak bird] in bird?.notice = nil }
-        reminder = work
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
     }
 
     /// 투명하게 한 창을 대신할 원래 상태의 창. `ignoresMouseEvents`를 한 번이라도 지정하면(false라도) 투명한 여백까지
     /// 클릭을 가로채 옆의 새나 뒤의 앱을 누를 수 없고 되돌릴 방법도 없어서, 창을 새로 만든다.
     func renewed() -> BirdWindow {
-        reminder?.cancel()
         contentView = nil
-        bird.notice = nil
+        bird.hover(at: nil)
         bird.faded = false
         let new = BirdWindow(bird: bird)
         new.setFrame(frame, display: false)
