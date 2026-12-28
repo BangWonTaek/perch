@@ -21,23 +21,16 @@ struct LaunchOptions: Equatable {
     }
 }
 
-/// Claude Code가 알려준 지금 상태. `/model`, `/context`에 나오는 것과 같은 값이다.
+/// Claude Code가 알려준 지금 상태. `/model`에 나오는 것과 같은 값이다.
 struct ClaudeStatus: Equatable {
     struct Model: Equatable { var value: String; var id: String; var name: String; var detail: String; var older: Bool; var efforts: [String]; var auto: Bool }
-    struct Context: Equatable {
-        struct Part: Equatable { var name: String; var tokens: Int }
-        var used: Int, limit: Int, percent: Int
-        var parts: [Part]
-    }
-
     /// 물어볼 제어 요청들
-    static let requests = ["initialize", "get_settings", "get_context_usage", "get_usage"]
+    static let requests = ["initialize", "get_settings", "get_usage"]
 
     var models: [Model] = []
     var model: String?
     var effort: String?
     var mode: String?
-    var context: Context?
 
     mutating func apply(_ kind: String, _ body: [String: Any]) {
         switch kind {
@@ -53,11 +46,6 @@ struct ClaudeStatus: Equatable {
             guard let applied = body["applied"] as? [String: Any] else { return }
             model = applied["model"] as? String
             effort = applied["effort"] as? String
-        case "get_context_usage":
-            guard let used = body["totalTokens"] as? Int, let limit = body["maxTokens"] as? Int else { return }
-            let parts = (body["categories"] as? [[String: Any]] ?? []).filter { $0["kind"] as? String == "used" }
-            context = Context(used: used, limit: limit, percent: body["percentage"] as? Int ?? 0,
-                              parts: parts.map { .init(name: $0["name"] as? String ?? "", tokens: $0["tokens"] as? Int ?? 0) })
         default: break
         }
     }
@@ -162,7 +150,7 @@ enum PermissionMode {
     }
 }
 
-/// 대화창 위쪽의 컨텍스트와 한도. 누르면 자세히 보여준다.
+/// 대화창 위쪽의 한도. 누르면 자세히 보여준다.
 struct UsageBar: View {
     @ObservedObject var bird: Bird
     @ObservedObject private var accounts = Accounts.shared
@@ -171,16 +159,15 @@ struct UsageBar: View {
     private var usage: Usage? { accounts.usage[bird.record.config] }
 
     var body: some View {
-        if bird.status.context != nil || usage != nil {
+        if let usage {
             Button {
                 open = true
                 if Accounts.shared.shouldAskUsage(bird.record.config, every: 10) { Accounts.shared.readUsage(bird.record.config) }
             } label: {
                 HStack(spacing: 10) {
-                    if let c = bird.status.context { meter("컨텍스트", c.percent, c.percent >= 80) }
-                    if let l = usage?.percent("session") { meter("5시간", l.percent, l.warning) }
-                    if let l = usage?.percent("weekly_all") { meter("주간", l.percent, l.warning) }
-                    ForEach(Array((usage?.limits ?? []).filter { $0.kind == "weekly_scoped" }.enumerated()), id: \.offset) { _, l in
+                    if let l = usage.percent("session") { meter("5시간", l.percent, l.warning) }
+                    if let l = usage.percent("weekly_all") { meter("주간", l.percent, l.warning) }
+                    ForEach(Array(usage.limits.filter { $0.kind == "weekly_scoped" }.enumerated()), id: \.offset) { _, l in
                         meter(l.scope ?? "일부 모델", l.percent, l.warning)
                     }
                 }
@@ -188,7 +175,7 @@ struct UsageBar: View {
             }
             .buttonStyle(.plain).help("사용량 자세히 보기")
             .padding(.horizontal, 14).padding(.bottom, 8)
-            .popover(isPresented: $open, arrowEdge: .bottom) { UsageDetail(usage: usage, context: bird.status.context) }
+            .popover(isPresented: $open, arrowEdge: .bottom) { UsageDetail(usage: usage) }
         }
     }
 
@@ -220,40 +207,25 @@ private struct Bar: View {
 }
 
 struct UsageDetail: View {
-    var usage: Usage?
-    var context: ClaudeStatus.Context?
+    var usage: Usage
     @State var weekly = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let usage {
-                ForEach(Array(usage.limits.enumerated()), id: \.offset) { _, limit in
-                    VStack(alignment: .leading, spacing: 4) {
-                        row(limit.name, "\(limit.percent)% 사용").fontWeight(.medium)
-                        Bar(percent: limit.percent, warning: limit.warning)
-                        if let date = limit.resets {
-                            Text((limit.elapsed().map { $0 + " · " } ?? "") + "\(date.formatted(.dateTime.locale(Locale(identifier: "ko_KR")).month().day().weekday().hour().minute()))에 초기화")
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-            if usage?.day != nil || usage?.week != nil { Divider(); shares }
-            if usage != nil, context != nil { Divider() }
-            if let context {
+            ForEach(Array(usage.limits.enumerated()), id: \.offset) { _, limit in
                 VStack(alignment: .leading, spacing: 4) {
-                    row("컨텍스트", "\(count(context.used)) / \(count(context.limit)) (\(context.percent)%)").fontWeight(.medium)
-                    Bar(percent: context.percent, warning: context.percent >= 80)
-                    ForEach(Array(context.parts.enumerated()), id: \.offset) { _, part in
-                        row(part.name, count(part.tokens)).font(.caption).foregroundStyle(.secondary)
+                    HStack { Text(limit.name); Spacer(); Text("\(limit.percent)% 사용").monospacedDigit() }.fontWeight(.medium)
+                    Bar(percent: limit.percent, warning: limit.warning)
+                    if let date = limit.resets {
+                        Text((limit.elapsed().map { $0 + " · " } ?? "") + "\(date.formatted(.dateTime.locale(Locale(identifier: "ko_KR")).month().day().weekday().hour().minute()))에 초기화")
+                            .font(.caption).foregroundStyle(.secondary)
                     }
                 }
             }
+            if usage.day != nil || usage.week != nil { Divider(); shares }
         }
         .overlay(alignment: .bottomTrailing) {
-            if let usage {
-                Text("한도 확인 \(usage.read.formatted(date: .omitted, time: .standard)) · 1분마다").font(.caption2).foregroundStyle(.tertiary).offset(y: 12)
-            }
+            Text("한도 확인 \(usage.read.formatted(date: .omitted, time: .standard)) · 1분마다").font(.caption2).foregroundStyle(.tertiary).offset(y: 12)
         }
         .padding(14).padding(.bottom, 6).frame(width: 330)
     }
@@ -267,7 +239,7 @@ struct UsageDetail: View {
                 Picker("기간", selection: $weekly) { Text("24시간").tag(false); Text("7일").tag(true) }
                     .pickerStyle(.segmented).labelsHidden().controlSize(.small).fixedSize()
             }
-            if let share = weekly ? usage?.week : usage?.day {
+            if let share = weekly ? usage.week : usage.day {
                 Text("요청 \(share.requests)개 · 대화 \(share.sessions)개 · 이 맥의 대화만 어림, 서로 겹칠 수 있음").font(.caption).foregroundStyle(.secondary)
                 ForEach(Array(share.tips.enumerated()), id: \.offset) { _, tip in
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -285,14 +257,6 @@ struct UsageDetail: View {
             }
         }
         .fixedSize(horizontal: false, vertical: true)
-    }
-
-    private func row(_ name: String, _ value: String) -> some View {
-        HStack { Text(name); Spacer(); Text(value).monospacedDigit() }
-    }
-
-    private func count(_ tokens: Int) -> String {
-        tokens >= 1_000_000 ? String(format: "%.1fM", Double(tokens) / 1_000_000) : tokens >= 1000 ? String(format: "%.1fk", Double(tokens) / 1000) : "\(tokens)"
     }
 }
 

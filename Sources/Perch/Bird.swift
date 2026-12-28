@@ -74,6 +74,18 @@ enum Transcript {
         return try? handle.readToEnd()
     }
 
+    /// 마지막으로 말을 주고받은 시각. 파일의 수정 시각은 실행이 끝날 때 붙는 기록으로도 바뀔 수 있어 쓰지 않는다.
+    static func lastActivity(session: String, config: String, home: String = NSHomeDirectory()) -> Date? {
+        guard let url = url(session: session, config: config, home: home), let data = tail(of: url, bytes: 1 << 20) else { return nil }
+        let format = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+        for line in data.split(separator: 10).reversed() {
+            guard let m = try? JSONSerialization.jsonObject(with: Data(line)) as? [String: Any],
+                  ["user", "assistant"].contains(m["type"] as? String), let time = m["timestamp"] as? String else { continue }
+            if let date = try? format.parse(time) { return date }
+        }
+        return nil
+    }
+
     static func parse(_ data: Data, limit: Int = 200) -> [Message] {
         var messages: [Message] = []
         for line in data.split(separator: 10) {
@@ -125,15 +137,17 @@ final class Bird: ObservableObject {
     private var lastStatus = Date.distantPast
     private var afterStop: (() -> Void)?
     private var unseenDone = false
-    private var lastActivity = Date()
+    private var lastActivity: Date
     private var tracker = MoodTracker()
     /// 다른 창에서 진행 중인 대화를 따라 보여주기 위한 정보
     private var transcript: (session: String, url: URL)?
     private var shownVersion: Date?
     private var lastCheck = Date.distantPast
 
-    init(record: BirdRecord, model: String? = nil) {
+    /// 앱을 다시 켤 때는 마지막으로 대화한 시각을 넘겨, 자던 새가 계속 자게 한다.
+    init(record: BirdRecord, model: String? = nil, lastActivity: Date = Date()) {
         self.record = record
+        self.lastActivity = lastActivity
         self.model = model
         loadHistory()
     }
@@ -225,12 +239,12 @@ final class Bird: ObservableObject {
         stopProcess { [weak self] in self?.refreshStatus(force: true) }
     }
 
-    /// 모델, 컨텍스트, 한도를 다시 묻는다. 실행 중인 것이 없으면 잠깐 켜서 물어보고 끝낸다.
+    /// 모델과 한도를 다시 묻는다. 실행 중인 것이 없으면 잠깐 켜서 물어보고 끝낸다.
     func refreshStatus(force: Bool = false) {
         guard force || Date().timeIntervalSince(lastStatus) >= 60 else { return }
         if let process {
             lastStatus = Date()
-            process.askStatus(["get_settings", "get_context_usage"] + (Accounts.shared.shouldAskUsage(record.config) ? ["get_usage"] : []))
+            process.askStatus(["get_settings"] + (Accounts.shared.shouldAskUsage(record.config) ? ["get_usage"] : []))
             return
         }
         guard stopping == nil, !openingTerminal else { return }
@@ -254,11 +268,10 @@ final class Bird: ObservableObject {
         }
     }
 
-    /// 대화창이 보이는 동안 계속 불린다. 일하는 중이면 컨텍스트도 1분마다, 답변이 끝나면 바로 다시 묻는다.
-    /// 쉬는 동안에는 컨텍스트가 바뀌지 않으므로 묻지 않는다. 한도를 대신 물어볼 실행이 있는지 돌려준다.
+    /// 대화창이 보이는 동안 계속 불린다. 답변이 끝나면 바로 다시 묻는다. 한도를 대신 물어볼 실행이 있는지 돌려준다.
     func keepStatusFresh() -> Bool {
         guard process != nil else { return false }
-        if busy || lastStatus == .distantPast { refreshStatus() }
+        if lastStatus == .distantPast { refreshStatus() }
         return true
     }
 
@@ -359,14 +372,13 @@ final class Bird: ObservableObject {
 
     func startOver() {
         guard canLeave else { return }
-        // 대화를 비운 다음에 물어봐야 새 대화의 컨텍스트가 나온다.
+        // 대화를 비운 다음에 물어봐야 새 대화의 상태가 나온다.
         stopProcess { [weak self] in
             DispatchQueue.main.async { if let self, self.isBeingWatched() { self.refreshStatus(force: true) } }
         }
         record.sessionId = nil
         record.topic = nil
         messages = []
-        status.context = nil
         lastStatus = .distantPast
         acknowledge()
         onRecordChange()

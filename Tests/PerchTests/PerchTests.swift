@@ -31,6 +31,91 @@ final class PerchTests: XCTestCase {
         XCTAssertEqual(t.update(status: "something-new", statusUpdatedAt: now, now: now), .idle)
     }
 
+    func testSleepSurvivesRestart() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let project = home.appendingPathComponent(".claude/projects/-w")
+        try FileManager.default.createDirectory(at: project, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        // 파일은 방금 바뀌었어도 마지막으로 말을 주고받은 때를 따른다.
+        try Data(#"""
+        {"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":{"content":"안녕"}}
+        {"type":"assistant","timestamp":"2026-01-01T00:00:05.500Z","message":{"content":[]}}
+        {"type":"ai-title","aiTitle":"인사"}
+        """#.utf8).write(to: project.appendingPathComponent("s.jsonl"))
+        let last = try XCTUnwrap(Transcript.lastActivity(session: "s", config: ".claude", home: home.path))
+        XCTAssertEqual(last.timeIntervalSince1970, 1_767_225_605.5, accuracy: 0.01)
+        XCTAssertNil(Transcript.lastActivity(session: "none", config: ".claude", home: home.path))
+
+        let record = BirdRecord(folder: "/tmp", species: 0)
+        XCTAssertEqual(Bird(record: record, lastActivity: last).mood(now: last.addingTimeInterval(3599)), .idle)
+        XCTAssertEqual(Bird(record: record, lastActivity: last).mood(now: last.addingTimeInterval(3600)), .sleeping)
+        XCTAssertEqual(Bird(record: record).mood(), .idle)
+    }
+
+    /// 일반 해상도(1배율) 화면에서도 말풍선의 테두리와 꼬리가 번지지 않아야 한다.
+    func testBubbleIsSharpOnStandardDisplay() throws {
+        for pixel in [2.0, 3, 4, 5] {
+            for species in Species.all.indices {
+                let view = BirdView(look: Look(species: species, pixel: pixel, label: .hover, title: ""))
+                view.mood = .waiting
+                let size = view.bounds.size
+                let rep = try XCTUnwrap(NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width), pixelsHigh: Int(size.height), bitsPerSample: 8,
+                                                         samplesPerPixel: 4, hasAlpha: true, isPlanar: false, colorSpaceName: .deviceRGB, bytesPerRow: 0, bitsPerPixel: 0))
+                view.cacheDisplay(in: view.bounds, to: rep)
+                // 글자 말고는 반투명한 점이 없어야 한다. 옅게 칠한 마우스 범위(0.01)는 뺀다.
+                for y in 0..<rep.pixelsHigh {
+                    for x in 0..<rep.pixelsWide {
+                        let alpha = rep.colorAt(x: x, y: y)?.alphaComponent ?? 0
+                        XCTAssertTrue(alpha < 0.05 || alpha > 0.95, "크기 \(pixel), 새 \(species): (\(x), \(y)) \(alpha)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// 새는 눌리고, 새 옆의 투명한 여백은 뒤로 넘어가야 한다. 새들이 붙어 있으면 여백이 옆의 새를 덮는다.
+    func testSeeThroughPassesClicksAndComesBack() throws {
+        let area = try XCTUnwrap(NSScreen.screens.first).visibleFrame
+        var window = BirdWindow(look: Look(species: 0, pixel: 3, label: .hover, title: "shop"))
+        window.setFrameOrigin(NSPoint(x: area.midX, y: area.midY))
+        window.orderFrontRegardless()
+        defer { window.close() }
+        func hits() -> [Bool] {
+            window.displayIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+            return [window.frame.width / 2, 5].map {
+                NSWindow.windowNumber(at: NSPoint(x: window.frame.minX + $0, y: window.frame.minY + 20), belowWindowWithWindowNumber: 0) == window.windowNumber
+            }
+        }
+        XCTAssertEqual(hits(), [true, false])
+        let frame = window.frame, bird = window.bird
+        bird.hover(at: NSPoint(x: bird.bounds.midX, y: bird.bounds.maxY - 10))
+        XCTAssertNotNil(bird.bubble)
+        window.becomeSeeThrough()
+        XCTAssertTrue(bird.faded)
+        XCTAssertNil(bird.bubble)
+        XCTAssertEqual(hits(), [false, false])
+        // 누른 자리에 새가 있으면 단축키를 잠깐 알려준다. 그동안에도 클릭은 뒤로 넘어간다.
+        XCTAssertTrue(window.covers(NSPoint(x: frame.midX, y: frame.minY + 20)))
+        XCTAssertFalse(window.covers(NSPoint(x: frame.minX + 5, y: frame.minY + 20)))
+        window.remindShortcut(for: 0.6)
+        XCTAssertEqual(bird.bubble?.contains("⌃⌥H"), true)
+        XCTAssertEqual(hits(), [false, false])
+        if let path = ProcessInfo.processInfo.environment["PERCH_SHOT"], let rep = bird.bitmapImageRepForCachingDisplay(in: bird.bounds) {
+            bird.cacheDisplay(in: bird.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path))
+        }
+        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.4))
+        XCTAssertNil(bird.bubble)
+        window.remindShortcut()
+        window = window.renewed()
+        XCTAssertEqual(window.frame, frame)
+        XCTAssertTrue(window.bird === bird && bird.window === window)
+        XCTAssertFalse(bird.faded)
+        XCTAssertNil(bird.bubble)
+        XCTAssertEqual(hits(), [true, false])
+    }
+
     func testSpeciesStayUniqueWhileAvailable() {
         var used = Set<Int>()
         for i in 0..<Species.all.count { used.insert(Species.pick(for: "session-\(i)", avoiding: used)) }
@@ -229,8 +314,7 @@ final class PerchTests: XCTestCase {
         for json in [
             #"{"type":"control_response","response":{"subtype":"success","request_id":"perch-status:initialize","response":{"current_permission_mode":"plan","models":[{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default"},{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus 5.6","supportedEffortLevels":["low","high"],"supportsAutoMode":true},{"value":"old","displayName":"Old","overflow":true}]}}}"#,
             #"{"type":"control_response","response":{"subtype":"success","request_id":"perch-status:get_settings","response":{"applied":{"model":"claude-opus-5-6","effort":"high"}}}}"#,
-            #"{"type":"control_response","response":{"subtype":"success","request_id":"perch-status:get_context_usage","response":{"totalTokens":195759,"maxTokens":1000000,"percentage":20,"categories":[{"name":"Messages","tokens":1224,"kind":"used"},{"name":"Free space","tokens":9,"kind":"free"}]}}}"#,
-            #"{"type":"control_response","response":{"subtype":"error","request_id":"perch-status:get_context_usage","error":"Unsupported"}}"#,
+            #"{"type":"control_response","response":{"subtype":"error","request_id":"perch-status:get_settings","error":"Unsupported"}}"#,
         ] {
             guard case .status(let kind, let body)? = events(json).first else { return XCTFail(json) }
             status.apply(kind, body)
@@ -239,7 +323,6 @@ final class PerchTests: XCTestCase {
         XCTAssertEqual(status.entry("old")?.older, true)
         XCTAssertEqual(status.effort, "high")
         XCTAssertEqual(status.mode, "plan")
-        XCTAssertEqual(status.context, .init(used: 195759, limit: 1_000_000, percent: 20, parts: [.init(name: "Messages", tokens: 1224)]))
         XCTAssertTrue(events(#"{"type":"control_response","response":{"subtype":"success","request_id":"other"}}"#).isEmpty)
         guard case .mode("acceptEdits")? = events(#"{"type":"system","subtype":"status","status":null,"permissionMode":"acceptEdits"}"#).first else { return XCTFail() }
 

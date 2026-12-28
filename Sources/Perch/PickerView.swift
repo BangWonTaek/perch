@@ -220,19 +220,28 @@ final class PickerPanel: NSPanel {
     }
 }
 
-/// 어느 앱을 쓰고 있든 ⌃⌥P로 부른다. 손쉬운 사용 권한이 필요 없다.
+/// 어느 앱을 쓰고 있든 ⌃⌥와 글자 하나로 부른다. 손쉬운 사용 권한이 필요 없다.
 enum HotKey {
-    private static var action: () -> Void = {}
-    private static var reference: EventHotKeyRef?
+    private static var actions: [UInt32: () -> Void] = [:]
+    private static var references: [EventHotKeyRef?] = []
 
-    @discardableResult static func register(_ run: @escaping () -> Void) -> Bool {
-        action = run
-        var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
-            DispatchQueue.main.async { HotKey.action() }
-            return noErr
-        }, 1, &type, nil, nil)
-        return RegisterEventHotKey(UInt32(kVK_ANSI_P), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x50455243, id: 1),
-                                   GetApplicationEventTarget(), 0, &reference) == noErr
+    /// `key`는 `kVK_ANSI_P` 같은 자판 번호
+    @discardableResult static func register(_ key: Int, _ run: @escaping () -> Void) -> Bool {
+        if actions.isEmpty {
+            var type = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+            InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
+                var id = EventHotKeyID()
+                GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+                let key = id.id
+                DispatchQueue.main.async { HotKey.actions[key]?() }
+                return noErr
+            }, 1, &type, nil, nil)
+        }
+        actions[UInt32(key)] = run
+        var reference: EventHotKeyRef?
+        let status = RegisterEventHotKey(UInt32(key), UInt32(controlKey | optionKey), EventHotKeyID(signature: 0x50455243, id: UInt32(key)),
+                                         GetApplicationEventTarget(), 0, &reference)
+        references.append(reference)
+        return status == noErr
     }
 }

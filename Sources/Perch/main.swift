@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let flock = Flock()
@@ -25,7 +26,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         item.menu = menu
         statusItem = item
         flock.start()
-        HotKey.register { [weak self] in self?.flock.findConversation() }
+        HotKey.register(kVK_ANSI_P) { [weak self] in self?.flock.findConversation() }
+        HotKey.register(kVK_ANSI_H) { [weak self] in self?.flock.seeThrough.toggle() }
         if flock.isEmpty { DispatchQueue.main.async { self.flock.findConversation() } }
     }
 

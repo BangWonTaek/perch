@@ -15,7 +15,7 @@ final class ActionItem: NSMenuItem {
 final class Flock {
     private final class Member {
         let bird: Bird
-        let window: BirdWindow
+        var window: BirdWindow
         let chat: ChatWindow
         init(bird: Bird) {
             self.bird = bird
@@ -31,16 +31,40 @@ final class Flock {
     private var timers: [Timer] = []
     private var tick = 0
     private var keyMonitor: Any?
+    private var clickMonitors: [Any] = []
     private var decorator: DecorateWindow?
     private lazy var picker = PickerPanel(choose: { [weak self] in self?.open($0) }, chooseFolder: { [weak self] in self?.chooseFolder() },
                                           startNew: { [weak self] in self?.start(in: $0.folder, config: $0.config) })
+
+    /// 모든 새를 투명하게 하고 클릭을 통과시킨다. 새가 안 눌리는 채로 남지 않게, 저장하지 않고 앱을 켜면 늘 원래대로 시작한다.
+    var seeThrough = false {
+        didSet {
+            guard seeThrough != oldValue else { return }
+            for member in members { if seeThrough { member.window.becomeSeeThrough() } else { member.window = member.window.renewed() } }
+            clickMonitors.forEach(NSEvent.removeMonitor)
+            clickMonitors = []
+            guard seeThrough else { return }
+            // 클릭이 새 창에 오지 않으므로 따로 지켜본다. 다른 앱의 클릭과 Perch 대화창의 클릭은 따로 온다. 마우스는 권한 없이 볼 수 있다.
+            clickMonitors = [
+                NSEvent.addGlobalMonitorForEvents(matching: .leftMouseDown) { [weak self] _ in self?.remindShortcut() },
+                NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak self] event in self?.remindShortcut(); return event },
+            ].compactMap { $0 }
+        }
+    }
+
+    private func remindShortcut() {
+        let point = NSEvent.mouseLocation
+        members.last { $0.window.covers(point) }?.window.remindShortcut()
+    }
 
     var isEmpty: Bool { members.isEmpty }
     var isWorking: Bool { members.contains { $0.bird.busy } }
 
     func start() {
         let saved = UserDefaults.standard.data(forKey: key).flatMap { try? JSONDecoder().decode([BirdRecord].self, from: $0) } ?? []
-        for record in saved where Species.all.indices.contains(record.species) { place(record) }
+        for record in saved where Species.all.indices.contains(record.species) {
+            place(record, lastActivity: record.sessionId.flatMap { Transcript.lastActivity(session: $0, config: record.config) } ?? Date())
+        }
         for (interval, action) in [(0.5, { [weak self] in self?.poll() }), (0.075, { [weak self] in self?.animate() })] as [(Double, () -> Void)] {
             let timer = Timer(timeInterval: interval, repeats: true) { _ in action() }
             RunLoop.main.add(timer, forMode: .common)
@@ -155,10 +179,11 @@ final class Flock {
         talk(to: member)
     }
 
-    @discardableResult private func place(_ record: BirdRecord) -> Member {
-        let member = Member(bird: Bird(record: record))
+    @discardableResult private func place(_ record: BirdRecord, lastActivity: Date = Date()) -> Member {
+        let member = Member(bird: Bird(record: record, lastActivity: lastActivity))
         let window = member.window
         window.stand(at: origin(for: record))
+        if seeThrough { window.becomeSeeThrough() }
         window.bird.onMoved = { [weak member] in
             guard let member else { return }
             member.bird.move(x: member.window.foot.x, y: member.window.foot.y)
@@ -255,6 +280,10 @@ final class Flock {
 
     func fill(_ menu: NSMenu) {
         menu.addItem(ActionItem("대화 찾기… (⌃⌥P)") { [weak self] in self?.findConversation() })
+        let see = ActionItem("새 투명하게 (⌃⌥H)", enabled: !members.isEmpty) { [weak self] in self?.seeThrough.toggle() }
+        see.state = seeThrough ? .on : .off
+        see.toolTip = "새들이 옅어지고 클릭은 뒤의 창으로 넘어가요."
+        menu.addItem(see)
         menu.addItem(.separator())
         for member in members {
             let item = NSMenuItem(title: "\(member.bird.record.title) · \(member.window.bird.mood.label)", action: nil, keyEquivalent: "")

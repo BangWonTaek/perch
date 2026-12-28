@@ -11,6 +11,8 @@ final class BirdView: NSView {
     var look: Look { didSet { if look != oldValue { needsDisplay = true } } }
     var mood: Mood = .idle { didSet { if mood != oldValue { needsDisplay = true } } }
     var notice: String? { didSet { needsDisplay = true } }
+    /// 옅게 그린다. 안내 말풍선(`notice`)만은 읽을 수 있게 또렷이 둔다.
+    var faded = false { didSet { needsDisplay = true } }
     var frameIndex = 0 { didSet { needsDisplay = true } }
     var onClick: () -> Void = {}
     var onMoved: () -> Void = {}
@@ -67,6 +69,22 @@ final class BirdView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
+        if faded, let context = NSGraphicsContext.current?.cgContext {
+            context.saveGState()
+            context.setAlpha(0.25)
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            drawBird()
+            if notice == nil, let bubble { drawBubble(bubble) }
+            context.endTransparencyLayer()
+            context.restoreGState()
+            if let notice { drawBubble(notice) }
+        } else {
+            drawBird()
+            if let bubble { drawBubble(bubble) }
+        }
+    }
+
+    private func drawBird() {
         // 완전히 투명한 곳은 macOS가 클릭을 뒤로 넘기므로, 눈에 띄지 않을 만큼만 칠한다.
         let touch = NSBezierPath()
         touch.windingRule = .nonZero
@@ -85,7 +103,6 @@ final class BirdView: NSView {
                 NSRect(x: left + CGFloat(x) * p, y: top + CGFloat(y) * p, width: p, height: p).fill()
             }
         }
-        if let bubble { drawBubble(bubble) }
         if look.label == .always { drawTag() }
     }
 
@@ -121,8 +138,8 @@ final class BirdView: NSView {
     }
 
     private func bubbleBox(_ string: NSAttributedString) -> NSRect {
-        let width = min(ceil(string.size().width) + 18, bounds.width)
-        return NSRect(x: ((bounds.width - width) / 2).rounded(), y: max(0, headTop - 31), width: width, height: 24) // 꼬리 3, 머리와의 간격 4
+        let width = min(ceil(string.size().width) + 20, bounds.width)
+        return NSRect(x: ((bounds.width - width) / 2).rounded(), y: max(0, headTop - 33), width: width, height: 24) // 꼬리 6, 머리와의 간격 3
     }
 
     private func drawBubble(_ text: String) {
@@ -131,10 +148,15 @@ final class BirdView: NSView {
         func shape(_ r: NSRect) { r.insetBy(dx: p, dy: 0).fill(); r.insetBy(dx: 0, dy: p).fill() }
         NSColor(white: 0.17, alpha: 1).setFill()
         shape(box)
-        NSRect(x: bounds.midX - p * 1.5, y: box.maxY, width: p * 3, height: p).fill()
+        // 테두리와 같은 두께로 그린 꼬리. 속을 채우면 테두리와 붙어 두꺼운 얼룩처럼 보인다.
+        // 반 칸에 걸치면 일반 해상도 화면에서 번지므로 자리를 맞춘다.
+        let line: CGFloat = 3, tail = bounds.midX.rounded() - line * 2
+        NSRect(x: tail, y: box.maxY, width: line * 4, height: line).fill()
+        NSRect(x: tail + line, y: box.maxY + line, width: line * 2, height: line).fill()
         NSColor.white.setFill()
-        shape(box.insetBy(dx: p / 1.5, dy: p / 1.5))
-        string.draw(in: NSRect(x: box.minX + 7, y: box.minY + 5, width: box.width - 14, height: 15))
+        shape(box.insetBy(dx: line, dy: line))
+        NSRect(x: tail + line, y: box.maxY - line, width: line * 2, height: line * 2).fill()
+        string.draw(in: NSRect(x: box.minX + 8, y: box.minY + 5, width: box.width - 16, height: 15))
     }
 
     override func menu(for event: NSEvent) -> NSMenu? { makeMenu() }
@@ -171,10 +193,13 @@ final class BirdView: NSView {
 
 final class BirdWindow: NSPanel {
     let bird: BirdView
+    private var reminder: DispatchWorkItem?
 
-    init(look: Look) {
-        bird = BirdView(look: look)
-        super.init(contentRect: NSRect(origin: .zero, size: BirdView.size(pixel: look.pixel, label: look.label)),
+    convenience init(look: Look) { self.init(bird: BirdView(look: look)) }
+
+    private init(bird: BirdView) {
+        self.bird = bird
+        super.init(contentRect: NSRect(origin: .zero, size: BirdView.size(pixel: bird.look.pixel, label: bird.look.label)),
                    styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         contentView = bird
         isOpaque = false
@@ -184,6 +209,42 @@ final class BirdWindow: NSPanel {
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         collectionBehavior = [.ignoresCycle]
+    }
+
+    /// 새에 가린 버튼을 누를 수 있게 옅어지고, 클릭은 뒤의 창으로 넘긴다.
+    func becomeSeeThrough() {
+        bird.faded = true
+        ignoresMouseEvents = true
+        bird.hover(at: nil)
+    }
+
+    /// 화면의 이 자리에 새나 말풍선이 있는지
+    func covers(_ point: NSPoint) -> Bool {
+        let inside = bird.convert(convertPoint(fromScreen: point), from: nil)
+        return bird.touchAreas.contains { $0.contains(inside) }
+    }
+
+    /// 투명할 때 새를 누르면 돌아오는 방법을 잠깐 알려준다.
+    func remindShortcut(for seconds: Double = 2.5) {
+        bird.notice = "⌃⌥H를 누르면 돌아와요"
+        reminder?.cancel()
+        let work = DispatchWorkItem { [weak bird] in bird?.notice = nil }
+        reminder = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: work)
+    }
+
+    /// 투명하게 한 창을 대신할 원래 상태의 창. `ignoresMouseEvents`를 한 번이라도 지정하면(false라도) 투명한 여백까지
+    /// 클릭을 가로채 옆의 새나 뒤의 앱을 누를 수 없고 되돌릴 방법도 없어서, 창을 새로 만든다.
+    func renewed() -> BirdWindow {
+        reminder?.cancel()
+        contentView = nil
+        bird.notice = nil
+        bird.faded = false
+        let new = BirdWindow(bird: bird)
+        new.setFrame(frame, display: false)
+        new.orderFrontRegardless()
+        close()
+        return new
     }
 
     /// 발이 있는 자리는 그대로 두고 모습과 크기를 바꾼다.

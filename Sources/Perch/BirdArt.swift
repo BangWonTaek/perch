@@ -184,13 +184,12 @@ enum BirdArt {
         case .sleeping:
             for x in -1...1 { g[ex + x, ey] = line }
             // 머리 위로 떠오르는 z. 뒤집은 새에서도 글자는 바로 보이도록 미리 뒤집어 둔다.
+            // 어떤 배경에서도 대각선이 보이도록 둘레를 모두 어둡게 두른 뒤 흰 글자를 얹는다.
             let zx = 20, zy = 3 - (frame / 8) % 3
-            for (x, y) in [(0, 0), (1, 0), (2, 0), (3, 0), (2, 1), (1, 2), (0, 3), (1, 3), (2, 3), (3, 3)] {
-                g[flipped ? zx + 2 - x : zx + x + 1, zy + y + 1] = ink
-            }
-            for (x, y) in [(0, 0), (1, 0), (2, 0), (3, 0), (2, 1), (1, 2), (0, 3), (1, 3), (2, 3), (3, 3)] {
-                g[flipped ? zx + 3 - x : zx + x, zy + y] = 0xFFFFFF
-            }
+            let z = (0...4).flatMap { [($0, 0), (4 - $0, $0), ($0, 4)] }
+            func put(_ x: Int, _ y: Int, _ color: UInt32) { g[flipped ? zx + 4 - x : zx + x, zy + y] = color }
+            for (x, y) in z { for dx in -1...1 { for dy in -1...1 { put(x + dx, y + dy, ink) } } }
+            for (x, y) in z { put(x, y, 0xFFFFFF) }
         case .waiting: // 동그랗게 뜬 눈
             for x in 0...1 { for y in -1...1 { g[ex + x, ey + y] = ink } }
             g[ex, ey - 1] = 0xFFFFFF
